@@ -1,0 +1,409 @@
+import os
+
+# Define file contents
+schema_sql = """DROP TABLE IF EXISTS books;
+DROP TABLE IF EXISTS faqs;
+DROP TABLE IF EXISTS users;
+DROP TABLE IF EXISTS interaction_logs;
+
+CREATE TABLE books (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    author TEXT NOT NULL,
+    category TEXT NOT NULL,
+    available_copies INTEGER DEFAULT 1,
+    shelf_location TEXT
+);
+
+CREATE TABLE faqs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    intent TEXT UNIQUE NOT NULL,
+    keywords TEXT NOT NULL,
+    answer TEXT NOT NULL
+);
+
+CREATE TABLE users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT UNIQUE NOT NULL,
+    role TEXT CHECK(role IN ('student', 'admin')) DEFAULT 'student'
+);
+
+CREATE TABLE interaction_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+    query TEXT,
+    detected_intent TEXT
+);
+
+INSERT INTO books (title, author, category, available_copies, shelf_location) VALUES
+('Introduction to Algorithms', 'Thomas H. Cormen', 'Computer Science', 4, 'Shelf A-3'),
+('Clean Code', 'Robert C. Martin', 'Computer Science', 2, 'Shelf A-4'),
+('The Art of Computer Programming', 'Donald Knuth', 'Computer Science', 1, 'Shelf B-1'),
+('Calculus Volume 1', 'Tom M. Apostol', 'Mathematics', 3, 'Shelf C-2'),
+('Principles of Economics', 'N. Gregory Mankiw', 'Economics', 5, 'Shelf E-1');
+
+INSERT INTO faqs (intent, keywords, answer) VALUES
+('greetings', 'hello,hi,hey,greetings,good morning,good afternoon', 'Hello! Welcome to the College Library Assistant. How can I help you today?'),
+('timings', 'timing,hours,open,close,schedule,time', 'The library is open Monday through Friday from 8:00 AM to 8:00 PM, and Saturdays from 9:00 AM to 4:00 PM. We are closed on Sundays.'),
+('rules', 'rule,regulation,fine,late,borrow,policy', 'Students can borrow up to 3 books for 14 days. Late returns incur a fine of $0.50 per day per book. Silence must be maintained at all times.'),
+('membership', 'member,card,join,account,register', 'Your college ID card serves as your library membership card. Visit the front desk with your admission slip to activate your portal profile.');
+
+INSERT INTO users (username, role) VALUES ('admin', 'admin');
+"""
+
+app_py = """import sqlite3
+import os
+from flask import Flask, render_template, request, jsonify
+
+app = Flask(__name__)
+DATABASE = "library.db"
+
+def get_db():
+    conn = sqlite3.connect(DATABASE)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db():
+    if not os.path.exists(DATABASE):
+        with app.app_context():
+            db = get_db()
+            with app.open_resource('schema.sql', mode='r') as f:
+                db.cursor().executescript(f.read())
+            db.commit()
+
+def process_nlp_query(user_query):
+    query_clean = user_query.lower().strip()
+    db = get_db()
+    
+    db.execute("INSERT INTO interaction_logs (query, detected_intent) VALUES (?, ?)", (user_query, "unknown"))
+    db.commit()
+    log_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+    if any(k in query_clean for k in ["search", "find", "look for", "book"]):
+        search_terms = " ".join([w for w in query_clean.split() if w not in ["search", "find", "for", "a", "book", "any"]])
+        books = db.execute(
+            "SELECT * FROM books WHERE title LIKE ? OR author LIKE ? OR category LIKE ?",
+            (f'%{search_terms}%', f'%{search_terms}%', f'%{search_terms}%')
+        ).fetchall()
+        
+        if books:
+            response = "I found the following matches in our catalog:<br><br>"
+            for b in books:
+                status = "Available" if b['available_copies'] > 0 else "Out of Stock"
+                response += f"📖 <b>{b['title']}</b> by {b['author']}<br>📍 Location: {b['shelf_location']} | Status: {status} ({b['available_copies']} left)<br><br>"
+            db.execute("UPDATE interaction_logs SET detected_intent = ? WHERE id = ?", ("book_search", log_id))
+            db.commit()
+            return response
+    
+    if any(k in query_clean for k in ["recommend", "suggest", "reading list", "interest"]):
+        categories = ["Computer Science", "Mathematics", "Economics"]
+        matched_cat = next((cat for cat in categories if cat.lower() in query_clean), None)
+        
+        if matched_cat:
+            books = db.execute("SELECT * FROM books WHERE category = ? LIMIT 3", (matched_cat,)).fetchall()
+        else:
+            books = db.execute("SELECT * FROM books ORDER BY RANDOM() LIMIT 2").fetchall()
+            
+        response = "Here are some targeted recommendations for you:<br><br>"
+        for b in books:
+            response += f"⭐ <b>{b['title']}</b> ({b['category']})<br>"
+        db.execute("UPDATE interaction_logs SET detected_intent = ? WHERE id = ?", ("recommendation", log_id))
+        db.commit()
+        return response
+
+    faqs = db.execute("SELECT * FROM faqs").fetchall()
+    for faq in faqs:
+        keywords = [k.strip() for k in faq['keywords'].split(',')]
+        if any(keyword in query_clean for keyword in keywords):
+            db.execute("UPDATE interaction_logs SET detected_intent = ? WHERE id = ?", (faq['intent'], log_id))
+            db.commit()
+            return faq['answer']
+
+    return "I am sorry, I didn't quite catch that. You can ask me to search for a book, offer recommendations, or inquire about library timings, policies, and memberships!"
+
+@app.route('/')
+def index():
+    return render_template('index.html')
+
+@app.route('/admin')
+def admin():
+    db = get_db()
+    books = db.execute("SELECT * FROM books").fetchall()
+    faqs = db.execute("SELECT * FROM faqs").fetchall()
+    
+    total_queries = db.execute("SELECT COUNT(*) FROM interaction_logs").fetchone()[0]
+    popular_intent = db.execute("SELECT detected_intent, COUNT(detected_intent) as c FROM interaction_logs WHERE detected_intent != 'unknown' GROUP BY detected_intent ORDER BY c DESC LIMIT 1").fetchone()
+    intent_str = popular_intent['detected_intent'] if popular_intent else "None Yet"
+    
+    stats = {"total_queries": total_queries, "popular_intent": intent_str}
+    return render_template('admin.html', books=books, faqs=faqs, stats=stats)
+
+@app.route('/api/chat', methods=['POST'])
+def chat():
+    data = request.get_json() or {}
+    message = data.get("message", "")
+    if not message:
+        return jsonify({"response": "Please enter a valid statement."}), 400
+    reply = process_nlp_query(message)
+    return jsonify({"response": reply})
+
+@app.route('/api/books', methods=['POST'])
+def add_book():
+    data = request.form
+    db = get_db()
+    db.execute(
+        "INSERT INTO books (title, author, category, available_copies, shelf_location) VALUES (?, ?, ?, ?, ?)",
+        (data['title'], data['author'], data['category'], data['available_copies'], data['shelf_location'])
+    )
+    db.commit()
+    return jsonify({"status": "success", "message": "Book registered successfully!"})
+
+@app.route('/api/books/delete/<int:book_id>', methods=['POST'])
+def delete_book(book_id):
+    db = get_db()
+    db.execute("DELETE FROM books WHERE id = ?", (book_id,))
+    db.commit()
+    return jsonify({"status": "success", "message": "Book removed successfully!"})
+
+@app.route('/api/faqs', methods=['POST'])
+def save_faq():
+    data = request.form
+    db = get_db()
+    db.execute(
+        "INSERT OR REPLACE INTO faqs (intent, keywords, answer) VALUES (?, ?, ?)",
+        (data['intent'], data['keywords'], data['answer'])
+    )
+    db.commit()
+    return jsonify({"status": "success", "message": "FAQ Rule Updated!"})
+
+if __name__ == '__main__':
+    init_db()
+    app.run(debug=True, port=5000)
+"""
+
+base_html = """<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>University Library Portal</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+    <header class="app-header">
+        <div class="logo-area">
+            <h1>🏛️ Academic Library Hub</h1>
+        </div>
+        <nav class="navigation-links">
+            <a href="/">Chatbot Assistant</a>
+            <a href="/admin">Admin Control Panel</a>
+        </nav>
+    </header>
+    <main class="content-wrapper">
+        {% block content %}{% endblock %}
+    </main>
+</body>
+</html>
+"""
+
+index_html = """{% extends 'base.html' %}
+{% block content %}
+<div class="chat-container">
+    <div class="chat-window-header">
+        <h3>🤖 AI-Powered Library Assistant</h3>
+        <p>Ask me about books, hours, rules, or system recommendations.</p>
+    </div>
+    <div class="chat-box" id="chatBox">
+        <div class="msg bot-msg">
+            Hello! I am your virtual library guide. Ask me any catalog search questions or resource queries!
+        </div>
+    </div>
+    <div class="chat-input-area">
+        <input type="text" id="userInput" placeholder="Type your query here..." onkeypress="handleKeyPress(event)">
+        <button onclick="submitChat()">Send</button>
+    </div>
+</div>
+<script src="{{ url_for('static', filename='js/main.js') }}"></script>
+{% endblock %}
+"""
+
+admin_html = """{% extends 'base.html' %}
+{% block content %}
+<div class="admin-dashboard">
+    <h2>🛠️ System Administration Dashboard</h2>
+    <div class="metrics-row">
+        <div class="metric-card">
+            <h4>Total Chat Interactions</h4>
+            <p>{{ stats.total_queries }}</p>
+        </div>
+        <div class="metric-card">
+            <h4>Top Searched Intent</h4>
+            <p>{{ stats.popular_intent }}</p>
+        </div>
+    </div>
+    <div class="dashboard-grid">
+        <div class="panel-card">
+            <h3>Add New Book Entry</h3>
+            <form id="bookForm" onsubmit="handleFormSubmit(event, '/api/books')">
+                <input type="text" name="title" placeholder="Book Title" required>
+                <input type="text" name="author" placeholder="Author Name" required>
+                <input type="text" name="category" placeholder="Category" required>
+                <input type="number" name="available_copies" placeholder="Available Quantity" min="1" required>
+                <input type="text" name="shelf_location" placeholder="Shelf Location" required>
+                <button type="submit" class="btn btn-primary">Catalog Book</button>
+            </form>
+            <h3>Current Book Records</h3>
+            <div class="table-scroll">
+                <table>
+                    <thead><tr><th>Title</th><th>Author</th><th>Stock</th><th>Action</th></tr></thead>
+                    <tbody>
+                        {% for book in books %}
+                        <tr>
+                            <td>{{ book.title }}</td>
+                            <td>{{ book.author }}</td>
+                            <td>{{ book.available_copies }}</td>
+                            <td><button class="btn btn-danger" onclick="deleteRecord('/api/books/delete/{{ book.id }}')">Remove</button></td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+        <div class="panel-card">
+            <h3>Configure FAQ Responses</h3>
+            <form id="faqForm" onsubmit="handleFormSubmit(event, '/api/faqs')">
+                <input type="text" name="intent" placeholder="Unique Intent Name" required>
+                <input type="text" name="keywords" placeholder="Keywords (comma separated)" required>
+                <textarea name="answer" placeholder="Bot auto-response text..." rows="4" required></textarea>
+                <button type="submit" class="btn btn-primary">Update Knowledge Base</button>
+            </form>
+        </div>
+    </div>
+</div>
+<script src="{{ url_for('static', filename='js/main.js') }}"></script>
+{% endblock %}
+"""
+
+style_css = """:root {
+    --primary-color: #0c2340;
+    --secondary-color: #1d4ed8;
+    --bg-light: #f8fafc;
+    --text-dark: #1e293b;
+    --border-color: #cbd5e1;
+}
+body { font-family: sans-serif; background-color: var(--bg-light); color: var(--text-dark); margin: 0; }
+.app-header { background-color: var(--primary-color); color: white; padding: 1rem 2rem; display: flex; justify-content: space-between; align-items: center; }
+.navigation-links a { color: #cbd5e1; text-decoration: none; margin-left: 1.5rem; font-weight: 500; }
+.navigation-links a:hover { color: white; }
+.content-wrapper { max-width: 1200px; margin: 2rem auto; padding: 0 1rem; }
+.chat-container { max-width: 700px; margin: 0 auto; background: white; border-radius: 12px; box-shadow: 0 10px 15px rgba(0,0,0,0.1); display: flex; flex-direction: column; height: 70vh; }
+.chat-window-header { background: var(--primary-color); color: white; padding: 1.2rem; border-top-left-radius: 12px; border-top-right-radius: 12px; }
+.chat-window-header h3, .chat-window-header p { margin: 0; }
+.chat-box { flex: 1; padding: 1.5rem; overflow-y: auto; background: #f1f5f9; }
+.msg { margin-bottom: 1rem; padding: 0.8rem 1.2rem; border-radius: 15px; max-width: 75%; line-height: 1.4; word-wrap: break-word; }
+.bot-msg { background: white; color: var(--text-dark); border-bottom-left-radius: 2px; }
+.user-msg { background: var(--secondary-color); color: white; margin-left: auto; border-bottom-right-radius: 2px; }
+.chat-input-area { display: flex; padding: 1rem; background: white; border-top: 1px solid var(--border-color); }
+.chat-input-area input { flex: 1; padding: 0.75rem; border: 1px solid var(--border-color); border-radius: 6px; }
+.chat-input-area button { background: var(--secondary-color); color: white; border: none; padding: 0 1.5rem; margin-left: 0.5rem; border-radius: 6px; cursor: pointer; }
+.metrics-row { display: flex; gap: 1rem; margin-bottom: 2rem; }
+.metric-card { background: white; padding: 1.5rem; border-radius: 8px; flex: 1; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
+.dashboard-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 2rem; }
+@media (max-width: 768px) { .dashboard-grid { grid-template-columns: 1fr; } .metrics-row { flex-direction: column; } }
+.panel-card { background: white; padding: 1.5rem; border-radius: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
+form input, form textarea { width: 100%; padding: 0.6rem; margin-bottom: 0.8rem; border: 1px solid var(--border-color); border-radius: 4px; box-sizing: border-box; }
+.btn { padding: 0.5rem 1rem; border: none; border-radius: 4px; cursor: pointer; }
+.btn-primary { background: var(--secondary-color); color: white; width: 100%; font-weight: bold; }
+.btn-danger { background: #ef4444; color: white; padding: 0.25rem 0.5rem; font-size: 0.8rem; }
+.table-scroll { overflow-x: auto; max-height: 250px; margin-top: 1rem; }
+table { width: 100%; border-collapse: collapse; }
+th, td { padding: 0.6rem; text-align: left; border-bottom: 1px solid var(--border-color); }
+th { background: #f8fafc; }
+"""
+
+main_js = """function handleKeyPress(event) {
+    if (event.key === 'Enter') submitChat();
+}
+function submitChat() {
+    const inputField = document.getElementById("userInput");
+    const userText = inputField.value.trim();
+    if (!userText) return;
+    appendMessage(userText, "user-msg");
+    inputField.value = "";
+    fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: userText })
+    })
+    .then(response => response.json())
+    .then(data => appendMessage(data.response, "bot-msg"))
+    .catch(() => appendMessage("System communication error.", "bot-msg"));
+}
+function appendMessage(text, className) {
+    const chatBox = document.getElementById("chatBox");
+    const msgDiv = document.createElement("div");
+    msgDiv.className = `msg ${className}`;
+    msgDiv.innerHTML = text;
+    chatBox.appendChild(msgDiv);
+    chatBox.scrollTop = chatBox.scrollHeight;
+}
+function handleFormSubmit(event, url) {
+    event.preventDefault();
+    fetch(url, { method: 'POST', body: new FormData(event.target) })
+    .then(response => response.json())
+    .then(data => { alert(data.message); window.location.reload(); });
+}
+function deleteRecord(url) {
+    if (!confirm("Are you sure?")) return;
+    fetch(url, { method: 'POST' }).then(() => window.location.reload());
+}
+"""
+
+gitignore = """__pycache__/
+*.py[cod]
+venv/
+library.db
+"""
+
+readme_md = """# 🏛️ AI-Powered Library Assistant Chatbot
+A fully responsive, context-aware college library chatbot build using Python, Flask, and SQLite.
+
+## 🚀 Setup
+1. Setup environment: `python -m venv venv`
+2. Activate environment and run: `pip install flask`
+3. Launch app: `python app.py`
+"""
+
+# Directory Map
+structure = [
+    ("schema.sql", schema_sql),
+    ("app.py", app_py),
+    (".gitignore", gitignore),
+    ("README.md", readme_md),
+    ("templates/base.html", base_html),
+    ("templates/index.html", index_html),
+    ("templates/admin.html", admin_html),
+    ("static/css/style.css", style_css),
+    ("static/js/main.js", main_js),
+]
+
+# Write out files
+print("Building complete library chatbot workspace architecture...")
+for path, data in structure:
+    dirname = os.path.dirname(path)
+    if dirname and not os.path.exists(dirname):
+        os.makedirs(dirname)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(data)
+    print(f"Created: {path}")
+
+print("\\nInitialization Complete! You can now safely delete 'build_project.py'.")
+"""
+
+---
+
+### Step 2: Run the script
+Open your terminal or command prompt, navigate to your folder, and run:
+
+```bash
+python build_project.py
